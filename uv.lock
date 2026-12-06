@@ -657,7 +657,7 @@ wheels = [
 ]
 
 [[package]]
-name = "repo-investigation-agent"
+name = "repo-investigation"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [
