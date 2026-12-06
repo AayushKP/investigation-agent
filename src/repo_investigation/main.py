@@ -1,14 +1,33 @@
-from repo_investigation.tools import RepositoryTools
+import logging
+
+from repo_investigation.agent import RepositoryAgent
+from repo_investigation.logging_config import setup_logging
 
 
 def main():
-    repo = RepositoryTools("workspace/sample-project")
+    setup_logging()
 
-    print("Repository files:")
-    print(repo.list_files())
+    logger = logging.getLogger(__name__)
 
-    print("\nApplication source:")
-    print(repo.read_file("app.py"))
+    print("\n========== AI DEVELOPER AGENT ==========")
+
+    try:
+        agent = RepositoryAgent(repo_path="workspace/sample-project")
+
+        task = input("\nWhat should I investigate? ")
+
+        result = agent.run(task)
+
+        print("\n========== INVESTIGATION REPORT ==========")
+        print(result)
+
+    except KeyboardInterrupt:
+        logger.warning("Agent execution interrupted by user")
+        print("\nExecution interrupted.")
+
+    except Exception:
+        logger.exception("Application execution failed")
+        print("\nAgent failed. Check logs/agent.log for the full error.")
 
 
 if __name__ == "__main__":
