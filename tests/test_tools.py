@@ -5,6 +5,7 @@ from repo_investigation.tools import RepositoryTools
 
 @pytest.fixture
 def repo(tmp_path):
+
     (tmp_path / "README.md").write_text(
         "# Test Repository",
         encoding="utf-8",
@@ -21,7 +22,11 @@ def repo(tmp_path):
     return RepositoryTools(str(tmp_path))
 
 
+# LIST FILES
+
+
 def test_list_files(repo):
+
     files = repo.list_files()
 
     assert "README.md" in files
@@ -29,37 +34,57 @@ def test_list_files(repo):
 
 
 def test_list_files_ignores_dependency_directories(repo):
+
     ignored = repo.root / "node_modules"
     ignored.mkdir()
-    (ignored / "package.js").write_text("test", encoding="utf-8")
+
+    (ignored / "package.js").write_text(
+        "test",
+        encoding="utf-8",
+    )
 
     assert "node_modules/" not in repo.list_files()
 
 
+# READ FILE
+
+
 def test_read_file(repo):
-    assert repo.read_file("README.md") == "# Test Repository"
+
+    content = repo.read_file("README.md")
+
+    assert content == "# Test Repository"
 
 
 def test_missing_file(repo):
+
     with pytest.raises(ValueError):
         repo.read_file("missing.py")
 
 
 def test_path_traversal(repo):
+
     with pytest.raises(PermissionError):
         repo.read_file("../../.env")
 
 
 def test_absolute_path_outside_repository(repo, tmp_path):
-    outside = tmp_path.parent / "outside.txt"
-    outside.write_text("private", encoding="utf-8")
+
+    outside = tmp_path.parent / f"{tmp_path.name}-outside.txt"
+
+    outside.write_text(
+        "private",
+        encoding="utf-8",
+    )
 
     with pytest.raises(PermissionError):
         repo.read_file(str(outside))
 
 
 def test_read_file_rejects_oversized_file(repo):
+
     large_file = repo.root / "large.txt"
+
     large_file.write_text(
         "x" * (repo.MAX_FILE_SIZE + 1),
         encoding="utf-8",
@@ -69,7 +94,11 @@ def test_read_file_rejects_oversized_file(repo):
         repo.read_file("large.txt")
 
 
+# SEARCH CODE
+
+
 def test_search_code(repo):
+
     results = repo.search_code("password")
 
     assert len(results) == 2
@@ -78,6 +107,7 @@ def test_search_code(repo):
 
 
 def test_search_is_case_insensitive(repo):
+
     results = repo.search_code("AUTHENTICATE")
 
     assert len(results) == 1
@@ -85,13 +115,16 @@ def test_search_is_case_insensitive(repo):
 
 
 def test_search_rejects_empty_query(repo):
+
     with pytest.raises(ValueError):
         repo.search_code("   ")
 
 
 def test_search_ignores_dependency_directories(repo):
+
     ignored = repo.root / "node_modules"
     ignored.mkdir()
+
     (ignored / "secret.py").write_text(
         "password = 'hidden'",
         encoding="utf-8",
@@ -103,6 +136,7 @@ def test_search_ignores_dependency_directories(repo):
 
 
 def test_search_result_limit(repo):
+
     for index in range(110):
         (repo.root / f"file_{index}.txt").write_text(
             "needle\n",
@@ -114,7 +148,11 @@ def test_search_result_limit(repo):
     assert len(results) == repo.MAX_RESULTS
 
 
+# FILE METADATA
+
+
 def test_get_file_info(repo):
+
     info = repo.get_file_info("app.py")
 
     assert info["file"] == "app.py"
@@ -125,5 +163,6 @@ def test_get_file_info(repo):
 
 
 def test_get_file_info_rejects_missing_file(repo):
+
     with pytest.raises(ValueError):
         repo.get_file_info("missing.py")
