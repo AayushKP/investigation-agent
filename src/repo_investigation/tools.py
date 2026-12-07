@@ -10,16 +10,18 @@ class RepositoryTools:
     MAX_TOTAL_SCAN_BYTES = 20_000_000
     MAX_DIRECTORY_ENTRIES = 500
 
-    IGNORED_DIRS = {
-        ".git",
-        ".venv",
-        "__pycache__",
-        "node_modules",
-        ".pytest_cache",
-        ".ruff_cache",
-        "dist",
-        "build",
-    }
+    IGNORED_DIRS = frozenset(
+        {
+            ".git",
+            ".venv",
+            "__pycache__",
+            "node_modules",
+            ".pytest_cache",
+            ".ruff_cache",
+            "dist",
+            "build",
+        }
+    )
 
     def __init__(self, repo_root: str):
         self.root = Path(repo_root).resolve()
@@ -50,6 +52,9 @@ class RepositoryTools:
 
         for item in sorted(path.iterdir()):
             if item.name in self.IGNORED_DIRS:
+                continue
+
+            if item.is_symlink():
                 continue
 
             relative = item.relative_to(self.root).as_posix()
@@ -103,7 +108,6 @@ class RepositoryTools:
         ):
             current_path = Path(current_dir)
 
-            # Prune ignored and symlinked directories before traversal.
             dir_names[:] = sorted(
                 name
                 for name in dir_names
@@ -142,7 +146,11 @@ class RepositoryTools:
 
                     content = safe_path.read_text(encoding="utf-8")
 
-                except (OSError, UnicodeDecodeError, ValueError, PermissionError):
+                except (
+                    OSError,
+                    UnicodeDecodeError,
+                    ValueError,
+                ):
                     continue
 
                 for line_number, line in enumerate(
