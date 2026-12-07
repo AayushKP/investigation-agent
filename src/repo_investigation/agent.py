@@ -17,6 +17,7 @@ class RepositoryAgent:
         self.model = GEMINI_MODEL
         self.repo = RepositoryTools(repo_path)
 
+        self.tools_instance = RepositoryTools(repo_path)
         self.tools = self.create_tool_declarations()
 
         self.system_instruction = """
@@ -39,52 +40,105 @@ class RepositoryAgent:
         self.logger = logging.getLogger(__name__)
 
     def create_tool_declarations(self):
-        list_files = types.FunctionDeclaration(
-            name="list_files",
-            description="List files and directories in the repository.",
-            parameters_json_schema={
-                "type": "object",
-                "properties": {
-                    "directory": {
-                        "type": "string",
-                        "description": "Relative directory path. Use '.' for the repository root.",
-                    }
-                },
-            },
-        )
-
-        read_file = types.FunctionDeclaration(
-            name="read_file",
-            description="Read the contents of a repository file.",
-            parameters_json_schema={
-                "type": "object",
-                "properties": {
-                    "file_path": {
-                        "type": "string",
-                        "description": "Relative path of the file.",
-                    }
-                },
-                "required": ["file_path"],
-            },
-        )
-
         return [
             types.Tool(
                 function_declarations=[
-                    list_files,
-                    read_file,
+                    types.FunctionDeclaration(
+                        name="list_files",
+                        description=(
+                            "List files and directories inside the repository. "
+                            "Use this to understand the repository structure."
+                        ),
+                        parameters_json_schema={
+                            "type": "object",
+                            "properties": {
+                                "directory": {
+                                    "type": "string",
+                                    "description": (
+                                        "Repository-relative directory. "
+                                        "Use '.' for the repository root."
+                                    ),
+                                }
+                            },
+                        },
+                    ),
+                    types.FunctionDeclaration(
+                        name="read_file",
+                        description=(
+                            "Read a text file inside the repository. "
+                            "Use this after locating a relevant file."
+                        ),
+                        parameters_json_schema={
+                            "type": "object",
+                            "properties": {
+                                "file_path": {
+                                    "type": "string",
+                                    "description": "Repository-relative file path.",
+                                }
+                            },
+                            "required": ["file_path"],
+                        },
+                    ),
+                    types.FunctionDeclaration(
+                        name="search_code",
+                        description=(
+                            "Search source files for a string or code symbol. "
+                            "Use this to locate relevant implementations before "
+                            "reading complete files."
+                        ),
+                        parameters_json_schema={
+                            "type": "object",
+                            "properties": {
+                                "query": {
+                                    "type": "string",
+                                    "description": "Text to search for.",
+                                },
+                                "directory": {
+                                    "type": "string",
+                                    "description": (
+                                        "Optional repository-relative directory. "
+                                        "Defaults to '.'."
+                                    ),
+                                },
+                            },
+                            "required": ["query"],
+                        },
+                    ),
+                    types.FunctionDeclaration(
+                        name="get_file_info",
+                        description=(
+                            "Get metadata about a repository file, including "
+                            "its size, extension, and modification timestamp."
+                        ),
+                        parameters_json_schema={
+                            "type": "object",
+                            "properties": {
+                                "file_path": {
+                                    "type": "string",
+                                    "description": "Repository-relative file path.",
+                                }
+                            },
+                            "required": ["file_path"],
+                        },
+                    ),
                 ]
             )
         ]
 
-    def execute_tool(self, tool_name, arguments):
-        if tool_name == "list_files":
-            return self.repo.list_files(arguments.get("directory", "."))
+    def execute_tool(self, name: str, args: dict):
+        tool_registry = {
+            "list_files": self.tools_instance.list_files,
+            "read_file": self.tools_instance.read_file,
+            "search_code": self.tools_instance.search_code,
+            "get_file_info": self.tools_instance.get_file_info,
+        }
 
-        if tool_name == "read_file":
-            return self.repo.read_file(arguments["file_path"])
+        function = tool_registry.get(name)
 
-        raise ValueError(f"Unknown tool: {tool_name}")
+        if function is None:
+            raise ValueError(f"Unknown tool: {name}")
+
+        return function(**(args or {}))
 
     def run(self, task: str):
         run_id = str(uuid.uuid4())[:8]
