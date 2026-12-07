@@ -9,6 +9,7 @@ class RepositoryTools:
     MAX_FILES_SCANNED = 5_000
     MAX_TOTAL_SCAN_BYTES = 20_000_000
     MAX_DIRECTORY_ENTRIES = 500
+    MAX_LINE_RANGE = 200
 
     IGNORED_DIRS = frozenset(
         {
@@ -42,6 +43,18 @@ class RepositoryTools:
 
         return path
 
+    def _read_text_file(self, path: Path) -> str:
+        if not path.is_file():
+            raise ValueError("File does not exist")
+
+        if path.stat().st_size > self.MAX_FILE_SIZE:
+            raise ValueError("File exceeds the maximum allowed size")
+
+        try:
+            return path.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            raise ValueError("File is not valid UTF-8 text") from None
+
     def list_files(self, directory: str = ".") -> list[str]:
         path = self._resolve_path(directory)
 
@@ -51,10 +64,7 @@ class RepositoryTools:
         entries = []
 
         for item in sorted(path.iterdir()):
-            if item.name in self.IGNORED_DIRS:
-                continue
-
-            if item.is_symlink():
+            if item.name in self.IGNORED_DIRS or item.is_symlink():
                 continue
 
             relative = item.relative_to(self.root).as_posix()
@@ -71,17 +81,55 @@ class RepositoryTools:
 
     def read_file(self, file_path: str) -> str:
         path = self._resolve_path(file_path)
+        return self._read_text_file(path)
 
-        if not path.is_file():
-            raise ValueError("File does not exist")
+    def read_file_lines(
+        self,
+        file_path: str,
+        start_line: int,
+        end_line: int,
+    ) -> dict:
+        if (
+            isinstance(start_line, bool)
+            or not isinstance(start_line, int)
+            or start_line < 1
+        ):
+            raise ValueError("start_line must be a positive integer")
 
-        if path.stat().st_size > self.MAX_FILE_SIZE:
-            raise ValueError("File exceeds the maximum allowed size")
+        if (
+            isinstance(end_line, bool)
+            or not isinstance(end_line, int)
+            or end_line < start_line
+        ):
+            raise ValueError("end_line must be an integer >= start_line")
 
-        try:
-            return path.read_text(encoding="utf-8")
-        except UnicodeDecodeError:
-            raise ValueError("File is not valid UTF-8 text") from None
+        if end_line - start_line + 1 > self.MAX_LINE_RANGE:
+            raise ValueError(
+                f"Requested range cannot exceed {self.MAX_LINE_RANGE} lines"
+            )
+
+        path = self._resolve_path(file_path)
+        content = self._read_text_file(path)
+        all_lines = content.splitlines()
+
+        selected_lines = all_lines[start_line - 1 : end_line]
+
+        return {
+            "file": path.relative_to(self.root).as_posix(),
+            "requested_start_line": start_line,
+            "requested_end_line": end_line,
+            "total_lines": len(all_lines),
+            "lines": [
+                {
+                    "line": line_number,
+                    "content": line,
+                }
+                for line_number, line in enumerate(
+                    selected_lines,
+                    start=start_line,
+                )
+            ],
+        }
 
     def search_code(
         self,
@@ -146,11 +194,7 @@ class RepositoryTools:
 
                     content = safe_path.read_text(encoding="utf-8")
 
-                except (
-                    OSError,
-                    UnicodeDecodeError,
-                    ValueError,
-                ):
+                except (OSError, UnicodeDecodeError, ValueError):
                     continue
 
                 for line_number, line in enumerate(
