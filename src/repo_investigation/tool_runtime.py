@@ -11,6 +11,7 @@ from pydantic import (
     model_validator,
 )
 
+from repo_investigation.evidence import EvidenceLedger
 from repo_investigation.tools import RepositoryTools
 
 logger = logging.getLogger(__name__)
@@ -58,11 +59,13 @@ class GetFileInfoArgs(ToolArguments):
 
 
 class ToolExecutor:
-    """
-    Validates and executes an explicit allowlist of repository tools.
-    """
+    def __init__(
+        self,
+        repository_tools: RepositoryTools,
+        evidence_ledger: EvidenceLedger,
+    ):
+        self.evidence_ledger = evidence_ledger
 
-    def __init__(self, repository_tools: RepositoryTools):
         self.registry = {
             "list_files": (
                 ListFilesArgs,
@@ -95,9 +98,27 @@ class ToolExecutor:
         name: str,
         args: dict[str, Any] | None,
     ) -> dict[str, Any]:
-        tool = self.registry.get(name)
+        if not isinstance(name, str) or not name:
+            return {
+                "ok": False,
+                "error": {
+                    "type": "invalid_tool_name",
+                    "message": "A valid tool name is required.",
+                },
+            }
 
-        if tool is None:
+        if args is not None and not isinstance(args, dict):
+            return {
+                "ok": False,
+                "error": {
+                    "type": "invalid_arguments",
+                    "message": "Tool arguments must be an object.",
+                },
+            }
+
+        registered_tool = self.registry.get(name)
+
+        if registered_tool is None:
             return {
                 "ok": False,
                 "error": {
@@ -106,7 +127,7 @@ class ToolExecutor:
                 },
             }
 
-        argument_model, handler = tool
+        argument_model, handler = registered_tool
 
         try:
             validated_args = argument_model.model_validate(args or {})
@@ -132,6 +153,8 @@ class ToolExecutor:
         try:
             result = handler(**validated_args.model_dump())
 
+            self._record_evidence(name, result)
+
             return {
                 "ok": True,
                 "data": result,
@@ -142,7 +165,7 @@ class ToolExecutor:
                 "ok": False,
                 "error": {
                     "type": "permission_denied",
-                    "message": "The requested repository access is not allowed.",
+                    "message": ("The requested repository access is not allowed."),
                 },
             }
 
@@ -156,12 +179,28 @@ class ToolExecutor:
             }
 
         except Exception:
-            logger.exception("Unexpected error while executing tool: %s", name)
+            logger.exception(
+                "Unexpected error while executing tool: %s",
+                name,
+            )
 
             return {
                 "ok": False,
                 "error": {
                     "type": "internal_error",
-                    "message": "An unexpected error occurred during tool execution.",
+                    "message": ("An unexpected error occurred during tool execution."),
                 },
             }
+
+    def _record_evidence(self, name: str, result: Any) -> None:
+        if name == "search_code":
+            self.evidence_ledger.record_search_results(result)
+
+        elif name == "read_file_lines":
+            self.evidence_ledger.record_line_range(result)
+
+        elif name == "read_file":
+            self.evidence_ledger.record_full_file(
+                file="",
+                content="",
+            )
