@@ -1,4 +1,5 @@
 from collections import defaultdict
+from pathlib import PurePosixPath
 
 from repo_investigation.models import EvidenceReference
 
@@ -7,10 +8,15 @@ class EvidenceLedger:
     def __init__(self):
         self._lines: dict[str, set[int]] = defaultdict(set)
 
+    @staticmethod
+    def _normalize_path(file: str) -> str:
+        return PurePosixPath(file.replace("\\", "/")).as_posix()
+
     def record_line(self, file: str, line: int) -> None:
         if line < 1:
             raise ValueError("Line number must be positive")
 
+        file = self._normalize_path(file)
         self._lines[file].add(line)
 
     def record_search_results(self, results: list[dict]) -> None:
@@ -31,7 +37,8 @@ class EvidenceLedger:
             self.record_line(file, line_number)
 
     def supports(self, reference: EvidenceReference) -> bool:
-        inspected_lines = self._lines.get(reference.file, set())
+        file = self._normalize_path(reference.file)
+        inspected_lines = self._lines.get(file, set())
 
         requested_lines = set(range(reference.start_line, reference.end_line + 1))
 
