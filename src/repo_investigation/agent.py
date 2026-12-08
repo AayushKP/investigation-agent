@@ -6,6 +6,7 @@ import uuid
 from google.genai import errors, types
 
 from repo_investigation.config import GEMINI_MODEL, get_gemini_client
+from repo_investigation.tool_runtime import ToolExecutor
 from repo_investigation.tools import RepositoryTools
 
 
@@ -17,6 +18,7 @@ class RepositoryAgent:
         self.client = get_gemini_client()
         self.model = GEMINI_MODEL
         self.repository_tools = RepositoryTools(repo_path)
+        self.tool_executor = ToolExecutor(self.repository_tools)
         self.logger = logging.getLogger(__name__)
 
         self.system_instruction = """
@@ -188,20 +190,7 @@ If no issue is found, say so. Do not invent findings to fill the report.
         return [types.Tool(function_declarations=declarations)]
 
     def execute_tool(self, name: str, args: dict):
-        tool_registry = {
-            "list_files": self.repository_tools.list_files,
-            "read_file": self.repository_tools.read_file,
-            "read_file_lines": self.repository_tools.read_file_lines,
-            "search_code": self.repository_tools.search_code,
-            "get_file_info": self.repository_tools.get_file_info,
-        }
-
-        function = tool_registry.get(name)
-
-        if function is None:
-            raise ValueError(f"Unknown tool: {name}")
-
-        return function(**(args or {}))
+        return self.tool_executor.execute(name, args)
 
     def generate_with_retry(self, contents, logger):
         for attempt in range(self.MAX_RETRIES + 1):
@@ -305,36 +294,30 @@ If no issue is found, say so. Do not invent findings to fill the report.
                     args = dict(function_call.args or {})
 
                     logger.info("Tool requested: %s", name)
+
                     tool_start = time.perf_counter()
 
-                    try:
-                        logger.info("Executing tool: %s", name)
-                        result = self.execute_tool(name, args)
+                    tool_response = self.execute_tool(name, args)
 
-                        duration = time.perf_counter() - tool_start
+                    duration = time.perf_counter() - tool_start
 
+                    if tool_response["ok"]:
                         logger.info(
-                            "Tool completed: %s | Duration: %.3fs",
+                            "Tool completed successfully: %s | Duration: %.3fs",
                             name,
                             duration,
                         )
-                        logger.info(
-                            "Tool result size: %s characters",
-                            len(str(result)),
-                        )
-
-                        tool_response = {"result": result}
-
-                    except Exception as exc:
-                        duration = time.perf_counter() - tool_start
-
-                        logger.exception(
-                            "Tool execution failed: %s | Duration: %.3fs",
+                    else:
+                        logger.warning(
+                            "Tool execution rejected: %s | Error: %s",
                             name,
-                            duration,
+                            tool_response["error"]["type"],
                         )
 
-                        tool_response = {"error": str(exc)}
+                    logger.info(
+                        "Tool response size: %s characters",
+                        len(str(tool_response)),
+                    )
 
                     function_response_parts.append(
                         types.Part.from_function_response(
