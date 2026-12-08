@@ -1,23 +1,39 @@
+import json
 import logging
 import random
 import time
-import uuid
 
 from google.genai import errors, types
+from pydantic import ValidationError
 
 from repo_investigation.config import GEMINI_MODEL, get_gemini_client
+from repo_investigation.evidence import EvidenceLedger
+from repo_investigation.models import InvestigationReport
+from repo_investigation.session import SessionStore
+from repo_investigation.tool_runtime import ToolExecutor
 from repo_investigation.tools import RepositoryTools
 
 
 class RepositoryAgent:
     MAX_ITERATIONS = 8
     MAX_RETRIES = 3
+    MAX_TOOL_CALLS = 20
 
     def __init__(self, repo_path: str):
+        self.logger = logging.getLogger(__name__)
+
         self.client = get_gemini_client()
         self.model = GEMINI_MODEL
         self.repository_tools = RepositoryTools(repo_path)
-        self.logger = logging.getLogger(__name__)
+
+        self.evidence_ledger = EvidenceLedger()
+
+        self.tool_executor = ToolExecutor(
+            repository_tools=self.repository_tools,
+            evidence_ledger=self.evidence_ledger,
+        )
+
+        self.session_store = SessionStore()
 
         self.system_instruction = """
 You are an AI software engineering investigation agent.
@@ -53,6 +69,13 @@ EVIDENCE RULES:
 5. Explain the reasoning connecting the evidence to the conclusion.
 6. If evidence is incomplete, explicitly state what remains unknown.
 7. Do not present assumptions as confirmed vulnerabilities.
+8. Evidence ranges must stay within the exact line numbers returned
+   by repository tools.
+9. Never estimate or extrapolate an end_line.
+10. Prefer the smallest line range that directly supports the finding.
+11. If a finding depends on separate code locations, provide
+    multiple evidence references instead of one unnecessarily
+    broad range.
 
 SECURITY RULES:
 
@@ -65,28 +88,43 @@ SECURITY RULES:
 4. Do not modify or execute repository code.
 5. Do not access files outside the configured repository.
 
-FINAL REPORT FORMAT:
+FINAL OUTPUT:
 
-## Summary
-Briefly describe what you investigated and the overall result.
+Return a valid JSON object. Do not wrap it in Markdown fences.
 
-## Findings
-For each finding include:
+Use this exact structure:
 
-- Title
-- Severity: Critical, High, Medium, Low, or Informational
-- Evidence: file path and exact line range
-- Observed fact: what the source code directly shows
-- Analysis: why the observed behavior matters
-- Confidence: High, Medium, or Low
+{
+  "summary": "Investigation summary",
+  "findings": [
+    {
+      "title": "Finding title",
+      "severity": "high",
+      "observed_fact": "What the source code directly shows",
+      "analysis": "Why the observed behavior matters",
+      "confidence": "high",
+      "evidence": [
+        {
+          "file": "app.py",
+          "start_line": 1,
+          "end_line": 5
+        }
+      ]
+    }
+  ],
+  "caveats": []
+}
 
-Only assign severity when the task warrants a security or reliability
-assessment. Do not exaggerate severity.
+Allowed severity values:
+critical, high, medium, low, informational.
 
-## Caveats
-Mention missing evidence, assumptions, or areas not investigated.
+Allowed confidence values:
+high, medium, low.
 
-If no issue is found, say so. Do not invent findings to fill the report.
+Every finding must contain at least one evidence reference.
+Only cite source lines actually inspected through repository tools.
+Do not invent evidence.
+If no issues are found, return an empty findings array.
 """
 
         self.tool_declarations = self.create_tool_declarations()
@@ -188,20 +226,7 @@ If no issue is found, say so. Do not invent findings to fill the report.
         return [types.Tool(function_declarations=declarations)]
 
     def execute_tool(self, name: str, args: dict):
-        tool_registry = {
-            "list_files": self.repository_tools.list_files,
-            "read_file": self.repository_tools.read_file,
-            "read_file_lines": self.repository_tools.read_file_lines,
-            "search_code": self.repository_tools.search_code,
-            "get_file_info": self.repository_tools.get_file_info,
-        }
-
-        function = tool_registry.get(name)
-
-        if function is None:
-            raise ValueError(f"Unknown tool: {name}")
-
-        return function(**(args or {}))
+        return self.tool_executor.execute(name, args)
 
     def generate_with_retry(self, contents, logger):
         for attempt in range(self.MAX_RETRIES + 1):
@@ -244,15 +269,30 @@ If no issue is found, say so. Do not invent findings to fill the report.
         raise RuntimeError("Gemini request failed")
 
     def run(self, task: str):
-        run_id = str(uuid.uuid4())[:8]
+        if not isinstance(task, str) or not task.strip():
+            raise ValueError("Investigation task cannot be empty")
+        self.evidence_ledger = EvidenceLedger()
+
+        self.tool_executor = ToolExecutor(
+            repository_tools=self.repository_tools,
+            evidence_ledger=self.evidence_ledger,
+        )
+
+        session = self.session_store.create(task)
+        session.start()
+
+        run_id = session.id[:8]
+
         logger = logging.LoggerAdapter(
             self.logger,
             {"run_id": run_id},
         )
 
         start_time = time.perf_counter()
-        logger.info("Agent execution started")
-        logger.info("Task: %s", task)
+        tool_calls_executed = 0
+
+        logger.info("Investigation started")
+        logger.info("Session ID: %s", session.id)
         logger.info("Model: %s", self.model)
 
         contents = [
@@ -265,7 +305,7 @@ If no issue is found, say so. Do not invent findings to fill the report.
         try:
             for iteration in range(self.MAX_ITERATIONS):
                 logger.info(
-                    "Starting agent iteration %s/%s",
+                    "Agent iteration %s/%s",
                     iteration + 1,
                     self.MAX_ITERATIONS,
                 )
@@ -274,19 +314,72 @@ If no issue is found, say so. Do not invent findings to fill the report.
                 function_calls = response.function_calls or []
 
                 if not function_calls:
-                    logger.info("No more tool calls requested")
+                    final_text = response.text or "The model did not return a response."
 
-                    final_response = (
-                        response.text or "The model did not return a text response."
+                    report_text = final_text.strip()
+
+                    # Handle accidental Markdown JSON fences.
+                    if report_text.startswith("```"):
+                        report_lines = report_text.splitlines()
+                        report_lines = report_lines[1:]
+
+                        if report_lines and report_lines[-1].strip() == "```":
+                            report_lines = report_lines[:-1]
+
+                        report_text = "\n".join(report_lines)
+
+                    try:
+                        report = InvestigationReport.model_validate_json(report_text)
+
+                    except ValidationError as exc:
+                        session.record(
+                            "report_validation_failed",
+                            error_count=len(exc.errors()),
+                        )
+                        session.complete()
+
+                        logger.warning(
+                            "Model returned a report that did not match "
+                            "the required schema",
+                        )
+
+                        return (
+                            final_text
+                            + "\n\n"
+                            + "Warning: The report could not be validated "
+                            + "against the investigation schema."
+                        )
+
+                    unsupported = self.evidence_ledger.validate_report(report)
+
+                    evidence_valid = len(unsupported) == 0
+
+                    session.record(
+                        "report_validated",
+                        finding_count=len(report.findings),
+                        evidence_valid=evidence_valid,
+                        unsupported_reference_count=len(unsupported),
                     )
 
-                    logger.info("Final response generated")
-                    return final_response
+                    session.complete()
 
-                logger.info(
-                    "Gemini requested %s tool call(s)",
-                    len(function_calls),
-                )
+                    result = {
+                        "session_id": session.id,
+                        "report": report.model_dump(mode="json"),
+                        "evidence_validation": {
+                            "valid": evidence_valid,
+                            "unsupported_references": unsupported,
+                        },
+                        "evidence_collected": (self.evidence_ledger.snapshot()),
+                    }
+
+                    logger.info(
+                        "Investigation completed | Findings: %s | Evidence valid: %s",
+                        len(report.findings),
+                        evidence_valid,
+                    )
+
+                    return json.dumps(result, indent=2)
 
                 candidate = response.candidates[0] if response.candidates else None
 
@@ -299,42 +392,52 @@ If no issue is found, say so. Do not invent findings to fill the report.
                     name = function_call.name
 
                     if not name:
+                        session.record("invalid_function_call")
                         logger.warning("Gemini returned a function call without a name")
                         continue
 
-                    args = dict(function_call.args or {})
+                    tool_calls_executed += 1
 
-                    logger.info("Tool requested: %s", name)
-                    tool_start = time.perf_counter()
+                    if tool_calls_executed > self.MAX_TOOL_CALLS:
+                        tool_response = {
+                            "ok": False,
+                            "error": {
+                                "type": "tool_call_limit",
+                                "message": (
+                                    "Maximum tool calls for this investigation "
+                                    "have been reached."
+                                ),
+                            },
+                        }
 
-                    try:
-                        logger.info("Executing tool: %s", name)
-                        result = self.execute_tool(name, args)
+                    else:
+                        args = dict(function_call.args or {})
+
+                        logger.info("Tool requested: %s", name)
+                        tool_start = time.perf_counter()
+
+                        tool_response = self.execute_tool(name, args)
 
                         duration = time.perf_counter() - tool_start
 
+                        session.record(
+                            "tool_execution",
+                            tool=name,
+                            ok=tool_response["ok"],
+                            error_type=(
+                                tool_response["error"]["type"]
+                                if not tool_response["ok"]
+                                else None
+                            ),
+                            duration_seconds=round(duration, 3),
+                        )
+
                         logger.info(
-                            "Tool completed: %s | Duration: %.3fs",
+                            "Tool completed: %s | Success: %s | Duration: %.3fs",
                             name,
+                            tool_response["ok"],
                             duration,
                         )
-                        logger.info(
-                            "Tool result size: %s characters",
-                            len(str(result)),
-                        )
-
-                        tool_response = {"result": result}
-
-                    except Exception as exc:
-                        duration = time.perf_counter() - tool_start
-
-                        logger.exception(
-                            "Tool execution failed: %s | Duration: %.3fs",
-                            name,
-                            duration,
-                        )
-
-                        tool_response = {"error": str(exc)}
 
                     function_response_parts.append(
                         types.Part.from_function_response(
@@ -343,29 +446,40 @@ If no issue is found, say so. Do not invent findings to fill the report.
                         )
                     )
 
-                logger.info(
-                    "Sending %s tool result(s) back to Gemini",
-                    len(function_response_parts),
-                )
-
-                contents.append(
-                    types.Content(
-                        role="user",
-                        parts=function_response_parts,
+                if function_response_parts:
+                    contents.append(
+                        types.Content(
+                            role="user",
+                            parts=function_response_parts,
+                        )
                     )
-                )
 
-            logger.warning("Maximum agent iterations reached")
+            session.limit_reached()
 
-            return (
-                "Investigation stopped because the maximum number "
-                "of agent iterations was reached."
+            logger.warning("Investigation stopped at maximum iteration count")
+
+            return json.dumps(
+                {
+                    "session_id": session.id,
+                    "status": "limit_reached",
+                    "message": (
+                        "Investigation stopped because the maximum "
+                        "iteration count was reached."
+                    ),
+                    "evidence_collected": self.evidence_ledger.snapshot(),
+                },
+                indent=2,
             )
+
+        except Exception as exc:
+            session.fail(type(exc).__name__)
+            logger.exception("Investigation failed")
+            raise
 
         finally:
             duration = time.perf_counter() - start_time
 
             logger.info(
-                "Agent execution completed in %.2f seconds",
+                "Investigation execution finished in %.2f seconds",
                 duration,
             )

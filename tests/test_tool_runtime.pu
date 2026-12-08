@@ -1,0 +1,157 @@
+
+import pytest
+
+from repo_investigation.tool_runtime import ToolExecutor
+from repo_investigation.tools import RepositoryTools
+
+
+@pytest.fixture
+def executor(tmp_path):
+    (tmp_path / "app.py").write_text(
+        "users = {}\n"
+        "def register_user(username, password):\n"
+        "    users[username] = password\n",
+        encoding="utf-8",
+    )
+
+    repository_tools = RepositoryTools(str(tmp_path))
+
+    return ToolExecutor(repository_tools)
+
+
+def test_executor_exposes_only_registered_tools(executor):
+    assert set(executor.available_tools) == {
+        "list_files",
+        "read_file",
+        "read_file_lines",
+        "search_code",
+        "get_file_info",
+    }
+
+
+def test_executor_runs_valid_tool(executor):
+    result = executor.execute(
+        "read_file",
+        {"file_path": "app.py"},
+    )
+
+    assert result["ok"] is True
+    assert "users = {}" in result["data"]
+
+
+def test_executor_rejects_unknown_tool(executor):
+    result = executor.execute(
+        "delete_repository",
+        {},
+    )
+
+    assert result["ok"] is False
+    assert result["error"]["type"] == "unknown_tool"
+
+
+def test_executor_rejects_wrong_argument_type(executor):
+    result = executor.execute(
+        "read_file_lines",
+        {
+            "file_path": "app.py",
+            "start_line": "1",
+            "end_line": 2,
+        },
+    )
+
+    assert result["ok"] is False
+    assert result["error"]["type"] == "validation_error"
+
+
+def test_executor_rejects_extra_arguments(executor):
+    result = executor.execute(
+        "read_file",
+        {
+            "file_path": "app.py",
+            "delete_file": True,
+        },
+    )
+
+    assert result["ok"] is False
+    assert result["error"]["type"] == "validation_error"
+
+
+def test_executor_rejects_missing_arguments(executor):
+    result = executor.execute(
+        "read_file",
+        {},
+    )
+
+    assert result["ok"] is False
+    assert result["error"]["type"] == "validation_error"
+
+
+def test_executor_rejects_invalid_line_range(executor):
+    result = executor.execute(
+        "read_file_lines",
+        {
+            "file_path": "app.py",
+            "start_line": 10,
+            "end_line": 2,
+        },
+    )
+
+    assert result["ok"] is False
+    assert result["error"]["type"] == "validation_error"
+
+
+def test_executor_rejects_line_range_over_limit(executor):
+    result = executor.execute(
+        "read_file_lines",
+        {
+            "file_path": "app.py",
+            "start_line": 1,
+            "end_line": 201,
+        },
+    )
+
+    assert result["ok"] is False
+    assert result["error"]["type"] == "validation_error"
+
+
+def test_executor_returns_permission_error(executor):
+    result = executor.execute(
+        "read_file",
+        {"file_path": "../../outside.txt"},
+    )
+
+    assert result["ok"] is False
+    assert result["error"]["type"] == "permission_denied"
+
+
+def test_executor_returns_invalid_request(executor):
+    result = executor.execute(
+        "read_file",
+        {"file_path": "missing.py"},
+    )
+
+    assert result["ok"] is False
+    assert result["error"]["type"] == "invalid_request"
+
+
+def test_executor_does_not_expose_unexpected_exception(
+    tmp_path,
+    monkeypatch,
+):
+    repository_tools = RepositoryTools(str(tmp_path))
+
+    def fail_read(_file_path):
+        raise RuntimeError("internal database credentials")
+
+    monkeypatch.setattr(repository_tools, "read_file", fail_read)
+
+    executor = ToolExecutor(repository_tools)
+
+    result = executor.execute(
+        "read_file",
+        {"file_path": "app.py"},
+    )
+
+    assert result["ok"] is False
+    assert result["error"]["type"] == "internal_error"
+    assert "credentials" not in result["error"]["message"]
