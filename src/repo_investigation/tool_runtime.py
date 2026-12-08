@@ -1,4 +1,5 @@
 import logging
+from pathlib import Path
 from typing import Any
 
 from pydantic import (
@@ -65,6 +66,7 @@ class ToolExecutor:
         evidence_ledger: EvidenceLedger,
     ):
         self.evidence_ledger = evidence_ledger
+        self.repository_tools = repository_tools
 
         self.registry = {
             "list_files": (
@@ -73,7 +75,7 @@ class ToolExecutor:
             ),
             "read_file": (
                 ReadFileArgs,
-                repository_tools.read_file,
+                self._read_file_with_path,
             ),
             "read_file_lines": (
                 ReadFileLinesArgs,
@@ -93,39 +95,41 @@ class ToolExecutor:
     def available_tools(self) -> tuple[str, ...]:
         return tuple(self.registry.keys())
 
+    def _read_file_with_path(self, file_path: str) -> dict:
+        resolved = self.repository_tools._resolve_path(file_path)
+        relative_path = resolved.relative_to(self.repository_tools.root).as_posix()
+
+        content = self.repository_tools.read_file(file_path)
+
+        return {
+            "file": relative_path,
+            "content": content,
+        }
+
     def execute(
         self,
         name: str,
         args: dict[str, Any] | None,
     ) -> dict[str, Any]:
         if not isinstance(name, str) or not name:
-            return {
-                "ok": False,
-                "error": {
-                    "type": "invalid_tool_name",
-                    "message": "A valid tool name is required.",
-                },
-            }
+            return self._error(
+                "invalid_tool_name",
+                "A valid tool name is required.",
+            )
 
         if args is not None and not isinstance(args, dict):
-            return {
-                "ok": False,
-                "error": {
-                    "type": "invalid_arguments",
-                    "message": "Tool arguments must be an object.",
-                },
-            }
+            return self._error(
+                "invalid_arguments",
+                "Tool arguments must be an object.",
+            )
 
         registered_tool = self.registry.get(name)
 
         if registered_tool is None:
-            return {
-                "ok": False,
-                "error": {
-                    "type": "unknown_tool",
-                    "message": f"Tool '{name}' is not allowed.",
-                },
-            }
+            return self._error(
+                "unknown_tool",
+                f"Tool '{name}' is not allowed.",
+            )
 
         argument_model, handler = registered_tool
 
@@ -141,18 +145,14 @@ class ToolExecutor:
                 for error in exc.errors()
             ]
 
-            return {
-                "ok": False,
-                "error": {
-                    "type": "validation_error",
-                    "message": "Tool arguments failed validation.",
-                    "details": details,
-                },
-            }
+            return self._error(
+                "validation_error",
+                "Tool arguments failed validation.",
+                details=details,
+            )
 
         try:
             result = handler(**validated_args.model_dump())
-
             self._record_evidence(name, result)
 
             return {
@@ -161,22 +161,16 @@ class ToolExecutor:
             }
 
         except PermissionError:
-            return {
-                "ok": False,
-                "error": {
-                    "type": "permission_denied",
-                    "message": ("The requested repository access is not allowed."),
-                },
-            }
+            return self._error(
+                "permission_denied",
+                "The requested repository access is not allowed.",
+            )
 
         except ValueError as exc:
-            return {
-                "ok": False,
-                "error": {
-                    "type": "invalid_request",
-                    "message": str(exc),
-                },
-            }
+            return self._error(
+                "invalid_request",
+                str(exc),
+            )
 
         except Exception:
             logger.exception(
@@ -184,13 +178,10 @@ class ToolExecutor:
                 name,
             )
 
-            return {
-                "ok": False,
-                "error": {
-                    "type": "internal_error",
-                    "message": ("An unexpected error occurred during tool execution."),
-                },
-            }
+            return self._error(
+                "internal_error",
+                "An unexpected error occurred during tool execution.",
+            )
 
     def _record_evidence(self, name: str, result: Any) -> None:
         if name == "search_code":
@@ -201,6 +192,23 @@ class ToolExecutor:
 
         elif name == "read_file":
             self.evidence_ledger.record_full_file(
-                file="",
-                content="",
+                file=result["file"],
+                content=result["content"],
             )
+
+    @staticmethod
+    def _error(
+        error_type: str,
+        message: str,
+        **extra,
+    ) -> dict:
+        error = {
+            "type": error_type,
+            "message": message,
+        }
+        error.update(extra)
+
+        return {
+            "ok": False,
+            "error": error,
+        }
